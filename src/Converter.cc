@@ -116,7 +116,10 @@ void Converter::ParseExcludeIncludeOptions( std::string exclude_list, std::strin
    
 }
 
-std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileName, std::string outputFileName, bool slow, bool smart, eSmartConverterType smarttype, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, const std::string& systemName) {
+// auto_mode = true  : every candidate is fitted in the memory limit (n_io_blocks = -1 -> searched)
+// auto_mode = false : candidates are compared as they are with the fixed n_io_blocks (-T auto -B N); the converters
+//                     sizing their buffers from the memory limit (fast-limited, micro) are still sized by setMemoryLimit
+std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileName, std::string outputFileName, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, int n_io_blocks, const std::string& systemName) {
     hsize_t memoryLimit = memoryLimitInMb*1e6; // memory limit in bytes
 
     struct Candidate {
@@ -136,7 +139,16 @@ std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileN
         c.ptr.reset(p);
         // estimates below select the converter and cache the rotated chunk dimensions -> system name must be known here:
         p->setSystemName(systemName.c_str());
-        c.canUse = p->checkMemoryUsage(-1, memoryLimit, auto_mode); // -1: n_io_blocks found automatically
+        if (n_io_blocks > 0 && p->usesIOBlocks()) {
+            p->setIOBlocks(n_io_blocks); // fixed block size (-B), with or without -a
+        }
+        if (!auto_mode) {
+            // no memory adjustment: size fast-limited / micro as an explicit -T would (getConverter)
+            if (memoryLimitInMb > 0 && setLimit) {
+                setLimit(memoryLimitInMb);
+            }
+        }
+        c.canUse = p->checkMemoryUsage(n_io_blocks, memoryLimit, auto_mode); // -1: n_io_blocks found automatically
         c.mem = p->reportMemoryAndExecTime();
         c.setMemoryLimit = std::move(setLimit);
         candidates.push_back(std::move(c));
@@ -200,65 +212,44 @@ std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileN
     return std::move(best->ptr); // the other candidates are destroyed (and their FITS files closed) here
 }
 
-std::unique_ptr<Converter> Converter::getConverter(std::string inputFileName, std::string outputFileName, bool slow, bool smart, eSmartConverterType smarttype, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, const std::string& systemName) {
-    // Explicitly requested non-smart converters (-T slow / fast / fast-limited) are handled first,
-    // so they can never fall through to the SmartConverter default below.
-    if (smarttype == eFastMemoryLimitedConverter) {
-        DEBUG(std::cout << "DEBUG : -T fast-limited -> using FastConverterLimitedMemory object with memory limit = " << memoryLimitInMb << " MB" << std::endl;);
-        FastConverterLimitedMemory* ptr = new FastConverterLimitedMemory(inputFileName, outputFileName, progress, zMips);
-        ptr->setMemoryLimit(memoryLimitInMb);
-        return std::unique_ptr<Converter>(ptr);
-    } else if (smarttype == eInvalidConverterType) {
-        throw "Invalid converter type (-T)";
+std::unique_ptr<Converter> Converter::getConverter(std::string inputFileName, std::string outputFileName, eSmartConverterType smarttype, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, int n_io_blocks, const std::string& systemName) {
+    // -T auto (the default): compare all converters and pick the fastest one which fits
+    if (smarttype == eAutoSelectedSmartConverter) {
+        DEBUG(std::cout << "DEBUG : -T auto -> selecting the optimal converter (auto_mode = " << auto_mode << ", n_io_blocks = " << n_io_blocks << ")" << std::endl;);
+        return getOptimalConverter(inputFileName, outputFileName, progress, zMips, memoryLimitInMb, auto_mode, n_io_blocks, systemName);
     }
 
-    SmartConverter* ptr = NULL;
-    if (smart) { // was also && memoryLimitInMb > 0
-        DEBUG(std::cout << "DEBUG : using SmartConverter object with memory limit = " << memoryLimitInMb << " MB." << " smarttype = " << smarttype << std::endl;);
-        if (smarttype == eAutoSelectedSmartConverter) {
-           DEBUG(std::cout << "DEBUG : using AutoSelectedSmartConverter object" << std::endl;);
-           if( auto_mode ){
-               return getOptimalConverter(inputFileName, outputFileName, slow, smart, smarttype, progress, zMips, memoryLimitInMb, auto_mode, systemName);
-           } else {
-              // otherwise use the default one:
-              ptr = new SmartConverter(inputFileName, outputFileName, progress, zMips);
-           }
-        } else {
-            if (smarttype == eSmartConverterChannelParallelTwoPass || smarttype == eSmartConverterChannelParallel) {
-                ptr = new SmartFastTwoPassConverter(inputFileName, outputFileName, progress, zMips);
-                DEBUG(std::cout << "DEBUG : using SmartFastTwoPassConverter object" << std::endl;);
-            } else if (smarttype == eSmartMicroMemoryConverter) {
-                ptr = new MicroMemoryConverter(inputFileName, outputFileName, progress, zMips);
-                DEBUG(std::cout << "DEBUG : using MicroMemoryConverter object" << std::endl;);
-            } else if (smarttype == eSmartConverterSpatialParallel) {
-                ptr = new SmartConverter(inputFileName, outputFileName, progress, zMips);
-                DEBUG(std::cout << "DEBUG : using SmartConverter object" << std::endl;);
-            } else {
-                // no silent fallback: an unhandled type here is a programming error
-                std::cerr << "ERROR : getConverter : unhandled smart converter type " << smarttype << std::endl;
-                throw "Unhandled smart converter type";
+    SmartConverter* ptr = NULL; // twopass, micro and spatial all derive from SmartConverter
+    switch (smarttype) {
+        case eFastMemoryLimitedConverter:
+            DEBUG(std::cout << "DEBUG : -T fast-limited -> using FastConverterLimitedMemory object with memory limit = " << memoryLimitInMb << " MB" << std::endl;);
+            {
+                FastConverterLimitedMemory* p = new FastConverterLimitedMemory(inputFileName, outputFileName, progress, zMips);
+                p->setMemoryLimit(memoryLimitInMb);
+                return std::unique_ptr<Converter>(p);
             }
-        }
-        ptr->setMemoryLimit(memoryLimitInMb);
-        std::unique_ptr<Converter> pSmartConverter(ptr);
-        return pSmartConverter;
-    } else {
-        if (memoryLimitInMb > 0) {
-            // Fast path with a memory limit: rotate in strips so the whole rotated cube
-            // (and full-size Z stats) never have to be in memory. Identical to FastConverter
-            // when the limit is large enough (single strip).
-            DEBUG(std::cout << "DEBUG : using FastConverterLimitedMemory object with memory limit = " << memoryLimitInMb << " MB" << std::endl;);
-            FastConverterLimitedMemory* ptr = new FastConverterLimitedMemory(inputFileName, outputFileName, progress, zMips);
-            ptr->setMemoryLimit(memoryLimitInMb);
-            return std::unique_ptr<Converter>(ptr);
-        } else {
-            std::cerr << "ERROR : memory limit must be specified for this converter (-M LIMIT-IN-MB)" << std::endl;
-        }
+        case eSmartConverterChannelParallelTwoPass:
+        case eSmartConverterChannelParallel:
+            ptr = new SmartFastTwoPassConverter(inputFileName, outputFileName, progress, zMips);
+            DEBUG(std::cout << "DEBUG : using SmartFastTwoPassConverter object" << std::endl;);
+            break;
+        case eSmartMicroMemoryConverter:
+            ptr = new MicroMemoryConverter(inputFileName, outputFileName, progress, zMips);
+            DEBUG(std::cout << "DEBUG : using MicroMemoryConverter object" << std::endl;);
+            break;
+        case eSmartConverterSpatialParallel:
+            ptr = new SmartConverter(inputFileName, outputFileName, progress, zMips);
+            DEBUG(std::cout << "DEBUG : using SmartConverter object" << std::endl;);
+            break;
+        case eInvalidConverterType:
+            throw "Invalid converter type (-T)";
+        default:
+            // no silent fallback: an unhandled type here is a programming error
+            std::cerr << "ERROR : getConverter : unhandled converter type " << smarttype << std::endl;
+            throw "Unhandled converter type";
     }
-    
-    
-    // fallback is micro memory converter (slowest):
-    ptr = new MicroMemoryConverter(inputFileName, outputFileName, progress, zMips);    
+    DEBUG(std::cout << "DEBUG : converter memory limit = " << memoryLimitInMb << " MB, smarttype = " << smarttype << std::endl;);
+    ptr->setMemoryLimit(memoryLimitInMb);
     return std::unique_ptr<Converter>(ptr);
 }
 

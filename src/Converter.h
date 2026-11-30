@@ -39,8 +39,9 @@ public:
     
     
     // static factory function to get the required or automatically suggested converter object:
-    static std::unique_ptr<Converter> getConverter(std::string inputFileName, std::string outputFileName, bool slow, bool smart, eSmartConverterType smarttype, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, const std::string& systemName);
-    static std::unique_ptr<Converter> getOptimalConverter(std::string inputFileName, std::string outputFileName, bool slow, bool smart, eSmartConverterType smarttype, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, const std::string& systemName);    
+    // smarttype = -T (eAutoSelectedSmartConverter -> getOptimalConverter), n_io_blocks = -1 (automatic) or the fixed -B value
+    static std::unique_ptr<Converter> getConverter(std::string inputFileName, std::string outputFileName, eSmartConverterType smarttype, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, int n_io_blocks, const std::string& systemName);
+    static std::unique_ptr<Converter> getOptimalConverter(std::string inputFileName, std::string outputFileName, bool progress, bool zMips, int memoryLimitInMb, bool auto_mode, int n_io_blocks, const std::string& systemName);    
     
     void convert();
     MemoryUsage reportMemoryUsage();

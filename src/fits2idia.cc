@@ -69,9 +69,9 @@ struct commandLineOptions
 {
    std::string inputFileName;
    std::string outputFileName;
-   bool slow{false};
-   bool smart{false};
-   eSmartConverterType smartconverter_type{eAutoSelectedSmartConverter};
+   eSmartConverterType smartconverter_type{eAutoSelectedSmartConverter}; // -T, default auto
+   bool ioBlocksSet{false}; // -B given explicitly -> fixed n_io_blocks (and with -T auto: no memory adjustment unless -a)
+   int ioBlocksValue{1};
    bool progress;
    bool onlyReportMemory{false};
    bool onlyReportMemoryAndExectime{false};
@@ -91,6 +91,7 @@ struct commandLineOptions
 
 bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
     extern int optind;
+    extern int optopt;
     extern char *optarg;
     std::string converter_type="unknown";
     
@@ -100,52 +101,74 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
     std::ostringstream usage;
     usage << "IDIA FITS to HDF5 converter version " << HDF5_CONVERTER_VERSION 
     << " using IDIA schema version " << SCHEMA_VERSION << std::endl
-    << "Usage: fits2idia [-o output_filename] [-p] [-m] [-z] input_filename" << std::endl << std::endl
-    << "Options:" << std::endl 
-    << "-a\tUse auto mode adjusting memory usage below the limit" << std::endl
-    << "-B\tNumber of freq-images (i.e. blocks) read in one read transation [default " << cmdLineOptions.n_io_blocks << "]" << std::endl
-    << "-C\tChunk the rotated dataset if it is worth doing so [default: " << cmdLineOptions.rotatedDatasetChunking << "]" << std::endl
-    << "-F\tForce chunking the rotated dataset regardless if worth doing but only in SLOW/SMART converters [default: " << cmdLineOptions.rotatedDatasetChunkingForced << "]" << std::endl
-    << "-L\tMaximum chunk size of the rotated dataset in MB, used with -C/-F (SLOW / SMART converters only) [default: " << Converter::maxSwizzledChunkBytes / 1e6 << " MB]" << std::endl
-    << "-K\tExplicit chunk dims of the rotated dataset as w,h[,d] (d defaults to full depth), implies -C, overrides -F/-L. For experiments (SLOW / SMART converters only)" << std::endl
-    << "-o\tOutput filename" << std::endl 
-    << "-S\tUse smart converter with MPI optimisations and still using small amount of memory (use -a to automatically adjust)" << std::endl 
-    << "-T\tType of smart converter: 'spatial' paralellised over pixels [DEFAULT], 'frequency', 'channel', 'twopass', (parallelised over channels) 'micro' " << std::endl
-    << "-p\tPrint progress output (by default the program is silent)" << std::endl
-    << "-v\tIncrease verbosity, can be repeated (-v -v or -vv): 1 = memory estimate details, 2 = per-block/tile timings, 3 = debug [default: " << DEFAULT_VERBOSITY_LEVEL << "]" << std::endl
-    << "-r\tUse auto mode adjusting memory usage below the limit (only for backward compatibility with the previous version of smart converter)" << std::endl
-    << "-H\tSystem name which can be used to use system specific I/O measurements (e.g. -H setonix), possible values: setonix, setonix-ssd, laptop" << std::endl
+    << "Usage: fits2idia [-o output_filename] [-p] [-M mem_MB] [-T converter] [-a] [-R|-m] [-z] input_filename" << std::endl << std::endl
+    << "Converter selection and memory:" << std::endl
+    << "-T\tConverter algorithm [default: auto]:" << std::endl
+    << "\t   auto         : fully automatic - picks the converter with the shortest predicted time which fits in the memory limit," << std::endl
+    << "\t                  and fits it in memory (implies -a, unless -B is given)" << std::endl
+    << "\t   twopass      : channel-parallel two-pass converter (aliases: channel, frequency, 2pass, channel-twopass, frequency-twopass, fast-twopass)" << std::endl
+    << "\t   micro        : minimum-memory converter (row blocks)" << std::endl
+    << "\t   fast-limited : keeps the cube in memory, rotates in strips of columns sized to the memory limit (alias: limited)" << std::endl
+    << "\t   spatial      : pixel-parallel smart converter (deprecated, to be removed)" << std::endl
+    << "-M\tMemory limit in MB [default: memory_limit from /etc/fits2idiarc, otherwise 90% of the limit detected from the system (cgroup, SLURM, ulimit -v or MemAvailable)]" << std::endl
+    << "-a\tAdjust the selected converter's parameters (block size -B, threads) to fit in the memory limit." << std::endl
+    << "\tAlways on with -T auto (unless -B is given). Without -a an explicit -T converter runs with -B (default 1) and stops if it does not fit." << std::endl
+    << "\tfast-limited and micro always size their buffers from the memory limit, with or without -a" << std::endl
+    << "-B\tFixed number of channels (blocks) read in one read transaction, used by twopass and spatial [default: 1, or chosen automatically with -a]." << std::endl
+    << "\tOverrides the automatic choice of -a whatever the order of the options; with -T auto it also switches the memory adjustment off unless -a is given" << std::endl
     << "-R\tReport predicted memory usage and execution time without performing the conversion" << std::endl
     << "-m\tReport predicted memory usage and exit without performing the conversion. This is for backward compatibility, use -R to also see predicted exection time." << std::endl
-    << "-M\tSpecify memory limit in MB [default: memory_limit from /etc/fits2idiarc, otherwise 90% of the limit detected from the system (cgroup, SLURM, ulimit -v or MemAvailable)]" << std::endl
-    << "-q\tSuppress all non-error output. Deprecated; this is now the default." << std::endl
+    << "-H\tSystem name which can be used to use system specific I/O measurements (e.g. -H setonix), possible values: setonix, setonix-ssd, laptop" << std::endl
+    << std::endl
+    << "Input / output:" << std::endl
+    << "-o\tOutput filename [default: input filename with .hdf5 extension]" << std::endl
     << "-w\tStatus file with the result of the run (STATUS=OK, MEMORY_LIMIT, REPORT_ONLY, ERROR, or STARTED after a crash), '-' = none [default: output_filename.status]" << std::endl
-    << "-z\tInclude axis 3 in mipmap calculation (currently not compatible with -s mode)." << std::endl
+    << "-z\tInclude axis 3 in mipmap calculation (not supported by all converters, e.g. twopass)" << std::endl
+    << std::endl
+    << "Rotated dataset chunking (not used by fast-limited):" << std::endl
+    << "-C\tChunk the rotated dataset if it is worth doing so [default: " << cmdLineOptions.rotatedDatasetChunking << "]" << std::endl
+    << "-F\tForce chunking the rotated dataset regardless if worth doing [default: " << cmdLineOptions.rotatedDatasetChunkingForced << "]" << std::endl
+    << "-L\tMaximum chunk size of the rotated dataset in MB, used with -C/-F [default: " << Converter::maxSwizzledChunkBytes / 1e6 << " MB]" << std::endl
+    << "-K\tExplicit chunk dims of the rotated dataset as w,h[,d] (d defaults to full depth), implies -C, overrides -F/-L. For experiments" << std::endl
+    << std::endl
+    << "Output messages:" << std::endl
+    << "-p\tPrint progress output (by default the program is silent)" << std::endl
+    << "-v\tIncrease verbosity, can be repeated (-v -v or -vv): 1 = memory estimate details, 2 = per-block/tile timings, 3 = debug [default: " << DEFAULT_VERBOSITY_LEVEL << "]" << std::endl
+    << "-q\tSuppress all non-error output. Deprecated; this is now the default." << std::endl
+    << std::endl
+    << "Removed options (they now stop with an error, please review the options above):" << std::endl
+    << "-s\tThe old SLOW converter is not available in this version, select the converter with -T" << std::endl
+    << "-S\tEvery converter is now selected with -T (default: auto)" << std::endl
+    << "-r\tUse -a" << std::endl
     << std::endl
     << "Additional options specifying parameters of the convertion (e.g. allow for approximations):" << std::endl
     << "-E\tExclude specific datasets which can be: r (rotated), s (standard), m (mipmaps), h (channel histograms), c (cube histogram)" << std::endl
     << "-I\tIxclude specific datasets which can be: r (rotated), s (standard), m (mipmaps), h (channel histograms), c (cube histogram)" << std::endl;
     
     usage << std::endl;
-    usage << "Recommended usage to specify optimal convertion algorithm, and how much memory they have available in MB (mem_MB):" << std::endl
-          << "   - to automatically select optimal smart conversion algorithm, execute : fits2idia INPUT.fits -o OUTPUT.hdf5 -p -M mem_MB -S -a" << std::endl
-          << "   - if user knowns which algorithm they want, execute: fits2idia INPUT.fits -o OUTPUT.hdf5 -p -M mem_MB -T ALGORITHM -a" << std::endl
-          << "   - to obtain estimated memory requirements and execution time, add option: -m or -R" << std::endl;
+    usage << "Recommended usage (mem_MB = memory available in MB):" << std::endl
+          << "   - fully automatic (picks the optimal converter and fits it in memory): fits2idia INPUT.fits -o OUTPUT.hdf5 -p -M mem_MB" << std::endl
+          << "   - if the user knows which converter they want                      : fits2idia INPUT.fits -o OUTPUT.hdf5 -p -M mem_MB -T CONVERTER -a" << std::endl
+          << "   - to obtain estimated memory requirements and execution time, add option: -R (or -m)" << std::endl;
 
     gVerbosityLevel = DEFAULT_VERBOSITY_LEVEL;
-    while ((opt = getopt(argc, argv, ":o:arsSpqmRCFzvM:B:T:H:E:I:K:L:w:")) != -1) {
+    while ((opt = getopt(argc, argv, ":o:apqmRCFzvM:B:T:H:E:I:K:L:w:")) != -1) {
         switch (opt) {
             case 'v':
                 gVerbosityLevel++;
                 break;
-            case 'a':
-            case 'r':
-                cmdLineOptions.auto_mode = true;
-                cmdLineOptions.n_io_blocks = -1; // it will be automatically calculated based on memory limit
+            // case 'r':
+            case 'a': // closest to '-r' so we may uncomment the previous line if we want back-ward compatibility
+                cmdLineOptions.auto_mode = true; // n_io_blocks = -1 (automatic) is set after the option loop unless -B is given
                 break;
             case 'B':
                 if (optarg) {
-                   cmdLineOptions.n_io_blocks = atol(optarg);
+                   cmdLineOptions.ioBlocksValue = atol(optarg);
+                   cmdLineOptions.ioBlocksSet = true;
+                   if (cmdLineOptions.ioBlocksValue < 1) {
+                      std::cerr << "Invalid -B " << optarg << " : the number of channels per block must be >= 1 (omit -B to choose it automatically)" << std::endl;
+                      err = true;
+                   }
                 }
                 break;
             case 'C':
@@ -210,15 +233,8 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
                 }
                 break;
                                 
-/*            case 'r':
-                cmdLineOptions.auto_mode = true;
-                break;*/
             case 'o':
                 cmdLineOptions.outputFileName.assign(optarg);
-                break;
-            case 'S':
-                // use smart converter
-                cmdLineOptions.smart = true;
                 break;
             case 'p':
                 cmdLineOptions.progress = true;
@@ -245,12 +261,12 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
                    cmdLineOptions.smartconverter_type = parse_smartconverter_type(converter_type.c_str());
                    DEBUG(printf("DEBUG : smartconverter_type = %d (%s)\n",(int)cmdLineOptions.smartconverter_type,converter_type.c_str()););
                    if (cmdLineOptions.smartconverter_type == eInvalidConverterType) {
-                      std::cerr << "Unknown converter type '" << converter_type << "' for -T. Valid: auto, spatial, channel (frequency), "
-                                << "twopass (2pass), micro, slow, fast, fast-limited (limited)." << std::endl;
+                      std::cerr << "Unknown converter type '" << converter_type << "' for -T. Valid: auto, twopass (channel, frequency, 2pass), "
+                                << "micro, fast-limited (limited), spatial (deprecated)." << std::endl;
                       err = true;
                    }
-                   // NOTE: -s / -S flags implied by the -T type are set after the option loop,
-                   //       so that the result does not depend on the order of -T and -S on the command line
+                   // NOTE: -a implied by -T auto is set after the option loop,
+                   //       so that the result does not depend on the order of -T, -a and -B on the command line
                 }
                 break;
             case 'z':
@@ -261,33 +277,37 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
                 break;
             case ':':
                 err = true;
-                std::cerr << "Missing argument for option " << opt << "." << std::endl;
+                std::cerr << "Missing argument for option -" << (char)optopt << "." << std::endl;
                 break;
             case '?':
                 err = true;
-                std::cerr << "Unknown option " << opt << "." << std::endl;
+                std::cerr << "Unknown option -" << (char)optopt << "." << std::endl;
+                // options of the previous versions, removed so that users review their command lines:
+                if (optopt == 's') {
+                    std::cerr << "The -s option (old SLOW converter) was removed: this version selects the converter with -T (default: auto)." << std::endl;
+                } else if (optopt == 'S') {
+                    std::cerr << "The -S option was removed: every converter is now selected with -T (default: auto)." << std::endl;
+                } else if (optopt == 'r') {
+                    std::cerr << "The -r option was removed: use -a." << std::endl;
+                }
+                if (optopt == 's' || optopt == 'S' || optopt == 'r') {
+                    std::cerr << "Please review the options below." << std::endl;
+                }
                 break;
         }
     }
     
-    // An explicit non-smart -T type overrides -s/-S, whatever their order on the command line
-    switch (cmdLineOptions.smartconverter_type) {
-        case eFastMemoryLimitedConverter:
-            cmdLineOptions.slow = false;
-            cmdLineOptions.smart = false;
-            break;
-        case eSmartConverterSpatialParallel:
-        case eSmartConverterChannelParallel:
-        case eSmartConverterChannelParallelTwoPass:
-        case eSmartMicroMemoryConverter:
-            if (cmdLineOptions.slow) {
-                std::cerr << "WARNING: -s ignored because -T " << converter_type << " selects a smart converter" << std::endl;
-            }
-            cmdLineOptions.slow = false;
-            cmdLineOptions.smart = true;    // -T <smart type> implies -S
-            break;
-        default:
-            break;
+    // Resolved after the option loop, so that the order of -T, -a and -B does not matter:
+    //  - -T auto (the default) is fully automatic: pick the converter AND fit it in memory (= -a),
+    //    unless -B fixes the block size (then no memory adjustment, unless -a is also given)
+    //  - an explicit -B always wins over the automatic block size of -a
+    if (cmdLineOptions.smartconverter_type == eAutoSelectedSmartConverter && !cmdLineOptions.ioBlocksSet) {
+        cmdLineOptions.auto_mode = true;
+    }
+    if (cmdLineOptions.ioBlocksSet) {
+        cmdLineOptions.n_io_blocks = cmdLineOptions.ioBlocksValue;
+    } else if (cmdLineOptions.auto_mode) {
+        cmdLineOptions.n_io_blocks = -1; // calculated automatically from the memory limit
     }
 
     if (strlen(cmdLineOptions.systemName.c_str()) <= 0 ) {
@@ -422,8 +442,9 @@ int main(int argc, char** argv) {
 
     try {
         converter = Converter::getConverter(cmdLineOptions.inputFileName, cmdLineOptions.outputFileName, 
-                                            false, cmdLineOptions.smart, cmdLineOptions.smartconverter_type, cmdLineOptions.progress, 
-                                            cmdLineOptions.zMips, cmdLineOptions.memoryLimitInMb, cmdLineOptions.auto_mode, cmdLineOptions.systemName);
+                                            cmdLineOptions.smartconverter_type, cmdLineOptions.progress, 
+                                            cmdLineOptions.zMips, cmdLineOptions.memoryLimitInMb, cmdLineOptions.auto_mode,
+                                            cmdLineOptions.n_io_blocks, cmdLineOptions.systemName);
         
         if (strlen(cmdLineOptions.systemName.c_str())>0) {
            converter->setSystemName(cmdLineOptions.systemName.c_str());
@@ -475,7 +496,7 @@ int main(int argc, char** argv) {
             }
         }
                 
-        DEBUG(std::cout << "Converting FITS file " << cmdLineOptions.inputFileName << " to HDF5 file " << cmdLineOptions.outputFileName << (cmdLineOptions.slow ? " using slower, memory-efficient method" : "") << std::endl;);
+        DEBUG(std::cout << "Converting FITS file " << cmdLineOptions.inputFileName << " to HDF5 file " << cmdLineOptions.outputFileName << std::endl;);
 
         converter->convert();
     } catch (const char* msg) {
