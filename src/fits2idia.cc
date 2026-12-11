@@ -87,6 +87,7 @@ struct commandLineOptions
    std::string include_list;
    std::string systemName;
    std::string statusFileName; // empty = <output>.status, "-" = no status file
+   bool ioProbe{false}; // -P : quick file-system probe, record only
 };
 
 bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
@@ -119,6 +120,8 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
     << "-R\tReport predicted memory usage and execution time without performing the conversion" << std::endl
     << "-m\tReport predicted memory usage and exit without performing the conversion. This is for backward compatibility, use -R to also see predicted exection time." << std::endl
     << "-H\tSystem name which can be used to use system specific I/O measurements (e.g. -H setonix), possible values: setonix, setonix-ssd, laptop" << std::endl
+    << "-P\tQuick I/O probe (~5-15 s) before the conversion: times a few writes in the output directory and reads of the input file," << std::endl
+    << "\tand compares them with the -H curves (IO_PROBE lines and the .status file). Record only: does not change the predictions or the converter choice" << std::endl
     << std::endl
     << "Input / output:" << std::endl
     << "-o\tOutput filename [default: input filename with .hdf5 extension]" << std::endl
@@ -152,7 +155,7 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
           << "   - to obtain estimated memory requirements and execution time, add option: -R (or -m)" << std::endl;
 
     gVerbosityLevel = DEFAULT_VERBOSITY_LEVEL;
-    while ((opt = getopt(argc, argv, ":o:apqmRCFzvM:B:T:H:E:I:K:L:w:")) != -1) {
+    while ((opt = getopt(argc, argv, ":o:apqmRCFzvPM:B:T:H:E:I:K:L:w:")) != -1) {
         switch (opt) {
             case 'v':
                 gVerbosityLevel++;
@@ -238,6 +241,9 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
                 break;
             case 'p':
                 cmdLineOptions.progress = true;
+                break;
+            case 'P':
+                cmdLineOptions.ioProbe = true;
                 break;
             case 'q':
                 std::cerr << "The -q flag is deprecated. The converter is quiet by default." << std::endl;
@@ -478,6 +484,18 @@ int main(int argc, char** argv) {
                status.add("PREDICTED_MEMORY_MB", std::to_string(converter->calculateMemoryUsage().total / 1000000));
                status.set("MEMORY_LIMIT", "predicted memory exceeds the memory limit of " + std::to_string(cmdLineOptions.memoryLimitInMb) + " MB");
                return 1;
+            }
+        }
+
+        // quick file-system probe, record only (does not change the predictions or the choice made above)
+        if (cmdLineOptions.ioProbe) {
+            for (const auto& r : runIOProbe(cmdLineOptions.outputFileName, cmdLineOptions.inputFileName, cmdLineOptions.systemName.c_str())) {
+                std::string key = "IO_PROBE_" + r.name;
+                std::transform(key.begin(), key.end(), key.begin(), ::toupper);
+                std::ostringstream mbs, fac;
+                mbs << r.mbPerSec; fac << r.factor;
+                status.add(key + "_MBS", mbs.str());
+                status.add(key + "_FACTOR", fac.str());
             }
         }
 

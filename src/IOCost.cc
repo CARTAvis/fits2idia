@@ -119,13 +119,13 @@ hsize_t plateauBytes(const IOCostModel& m, double fraction) {
     return c.back().first;
 }
 
-bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel& writeBW, bool use_random_read_write /*=false*/ )
+bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel& writeBW, bool use_random_read_write /*=false*/, bool quiet /*=false*/ )
 {
-   std::cout << "COST_REPORT for " << system_name << std::endl;
+   if (!quiet) std::cout << "COST_REPORT for " << system_name << std::endl;
 
    // page 4 in 20260916_IO_BW_measurements_SETONIX.odt
    if (strncasecmp(system_name, "setonix-ssd", 11) == 0) {
-      printf("BW INFO : using BW measured on SETONIX (SSD/flash partition)\n");
+      if (!quiet) printf("BW INFO : using BW measured on SETONIX (SSD/flash partition)\n");
 
       if (use_random_read_write) {
          writeBW.bandwidthCurve = { // SSD/randwrite_bw_vs_size.txt
@@ -181,7 +181,7 @@ bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel
       return true;
    } else if (strncasecmp(system_name, "setonix", 7) == 0) {
       // see 20260916_IO_BW_measurements_SETONIX.odt
-      printf("BW INFO : using BW measured on SETONIX (normal Luster partition)\n");
+      if (!quiet) printf("BW INFO : using BW measured on SETONIX (normal Luster partition)\n");
 
       if (use_random_read_write) {
          writeBW.bandwidthCurve = { // randwrite_bw_vs_size.cc
@@ -283,12 +283,12 @@ bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel
    }
    
    static bool warned = false;
-   if (!warned && strcasecmp(system_name, "laptop") != 0) {
+   if (!quiet && !warned && strcasecmp(system_name, "laptop") != 0) {
        printf("WARNING: system '%s' not recognised -> using laptop/external-HDD curves (use -H setonix / setonix-ssd)\n", system_name);
        warned = true;
    }
    
-   printf("BW INFO : using BW measured on laptop/external-hdd (DEFAULT)\n");
+   if (!quiet) printf("BW INFO : using BW measured on laptop/external-hdd (DEFAULT)\n");
 
    // if specific system was not found above use the defaults below:  
    // LAPTOP BENCHMARKS on EXTERNAL HDD (see 20260916_IO_BW_measurements.odt) - these are used as default:
@@ -390,4 +390,167 @@ void addTiledRotationPhases(IOCostBreakdown& result,
     result.phases.push_back(writeAcc.toPhase(std::string("3rd pass: swizzledDataSet tile write") +
                                              (swizzledChunks.empty() ? " (contiguous)" : " (chunked)")));
     result.phases.push_back(statsZAcc.toPhase("3rd pass: statsZ tile write"));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Quick file-system probe (-P), RECORD ONLY -- see IOCost.h and docs/io_cost_calibration.md section 5.
+// Writes go to a temporary file next to the output file (same directory -> same Lustre striping/OSTs),
+// reads come from the input FITS file. Each test stops at its operation count or its time cap, whichever
+// comes first; writes are buffered (like the converters' HDF5 writes) and followed by one fsync, which is
+// included in the measured time. Nothing here changes the predictions or the converter choice.
+// ---------------------------------------------------------------------------------------------------
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <random>
+#include <cerrno>
+
+namespace {
+
+double secondsSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool fullPwrite(int fd, const char* buf, size_t n, off_t off) {
+    while (n > 0) {
+        ssize_t w = pwrite(fd, buf, n, off);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        buf += w; n -= w; off += w;
+    }
+    return true;
+}
+
+bool fullPread(int fd, char* buf, size_t n, off_t off) {
+    while (n > 0) {
+        ssize_t r = pread(fd, buf, n, off);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false; // end of file
+        buf += r; n -= r; off += r;
+    }
+    return true;
+}
+
+void finishResult(IOProbeResult& r, const IOCostModel& curve) {
+    const double bytes = (double)r.ops * r.bytesPerOp;
+    r.mbPerSec = (r.totalSec > 0) ? bytes / r.totalSec / 1e6 : 0;
+    r.curveMbPerSec = curve.bandwidthAt(r.bytesPerOp) / 1e6;
+    r.factor = (r.curveMbPerSec > 0) ? r.mbPerSec / r.curveMbPerSec : 0;
+}
+
+// random=true : ops at random aligned offsets within [0, spanBytes); random=false : consecutive ops from 0
+bool probeWrite(const std::string& path, IOProbeResult& r, hsize_t maxOps, hsize_t spanBytes, bool random,
+                double timeCapSec, const char* buf, std::mt19937_64& rng) {
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        std::cout << "WARNING : IO_PROBE cannot create " << path << " (" << strerror(errno) << ") -> write probe skipped" << std::endl;
+        return false;
+    }
+    const hsize_t slots = std::max<hsize_t>(1, spanBytes / r.bytesPerOp);
+    std::uniform_int_distribution<hsize_t> pick(0, slots - 1);
+    bool ok = true;
+    auto t0 = std::chrono::steady_clock::now();
+    for (hsize_t i = 0; i < maxOps; i++) {
+        off_t off = (off_t)((random ? pick(rng) : i) * r.bytesPerOp);
+        if (!fullPwrite(fd, buf, r.bytesPerOp, off)) { ok = false; break; }
+        r.ops++;
+        if (secondsSince(t0) > timeCapSec) break;
+    }
+    r.bufferedSec = secondsSince(t0);
+    if (ok && fsync(fd) != 0) ok = false;
+    r.totalSec = secondsSince(t0);
+    close(fd);
+    unlink(path.c_str());
+    if (!ok) std::cout << "WARNING : IO_PROBE write error on " << path << " (" << strerror(errno) << ")" << std::endl;
+    return ok;
+}
+
+bool probeRead(const std::string& path, IOProbeResult& r, hsize_t maxOps, bool random, double timeCapSec,
+               char* buf, std::mt19937_64& rng) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        std::cout << "WARNING : IO_PROBE cannot open " << path << " (" << strerror(errno) << ") -> read probe skipped" << std::endl;
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (hsize_t)st.st_size < r.bytesPerOp) { close(fd); return false; }
+    const hsize_t slots = (hsize_t)st.st_size / r.bytesPerOp;
+    maxOps = std::min(maxOps, slots);
+    std::uniform_int_distribution<hsize_t> pick(0, slots - 1);
+    // offsets chosen first, so that they can be dropped from the client page cache before timing
+    // (the campaigns re-read the same input file; POSIX_FADV_DONTNEED is advisory, a very high read
+    //  factor means the page cache was hit anyway)
+    std::vector<off_t> offs;
+    const hsize_t first = random ? 0 : pick(rng) % (slots - maxOps + 1);
+    for (hsize_t i = 0; i < maxOps; i++) offs.push_back((off_t)((random ? pick(rng) : first + i) * r.bytesPerOp));
+    fdatasync(fd); // DONTNEED does not drop dirty pages (e.g. an input file that was only just written)
+    for (off_t o : offs) posix_fadvise(fd, o, r.bytesPerOp, POSIX_FADV_DONTNEED);
+    bool ok = true;
+    auto t0 = std::chrono::steady_clock::now();
+    for (off_t o : offs) {
+        if (!fullPread(fd, buf, r.bytesPerOp, o)) { ok = false; break; }
+        r.ops++;
+        if (secondsSince(t0) > timeCapSec) break;
+    }
+    r.bufferedSec = r.totalSec = secondsSince(t0);
+    close(fd);
+    return ok;
+}
+
+} // namespace
+
+std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const std::string& inputFileName,
+                                      const char* system_name) {
+    IOCostModel seqRead, seqWrite, randRead, randWrite;
+    get_io_cost_model(system_name, seqRead, seqWrite, false, true);
+    get_io_cost_model(system_name, randRead, randWrite, true, true);
+
+    const hsize_t KiB = 1024, MiB = 1024 * 1024;
+    const size_t bufSize = 64 * MiB; // transient, freed before the conversion starts
+    std::vector<char> buf(bufSize);
+    for (size_t i = 0; i < bufSize; i++) buf[i] = (char)(i * 2654435761u >> 24); // non-zero, not trivially compressible
+    std::mt19937_64 rng(std::random_device{}());
+    const std::string tmp = outputFileName + ".ioprobe." + std::to_string(getpid());
+
+    std::cout << "--------------------------------------------------------------------------" << std::endl;
+    std::cout << "IO_PROBE (record only, does not change the predictions) for system " << system_name
+              << ": writes to " << tmp << ", reads from " << inputFileName << std::endl;
+    auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<IOProbeResult> out;
+    struct WriteTest { const char* name; hsize_t size, ops, span; bool random; double cap; const IOCostModel* curve; };
+    const WriteTest wtests[] = {
+        { "write_16KiB_random", 16 * KiB, 256, 256 * MiB, true,  2.0, &randWrite }, // swizzled writes of small-depth cubes
+        { "write_1MiB_random",  1 * MiB,  64, 1024 * MiB, true,  3.0, &randWrite }, // standard/swizzled tile writes of medium cubes
+        { "write_64MiB_seq",    64 * MiB,  4,    0,       false, 4.0, &seqWrite  }, // large block / strip writes
+    };
+    for (const auto& t : wtests) {
+        IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size;
+        if (probeWrite(tmp, r, t.ops, t.span, t.random, t.cap, buf.data(), rng) && r.ops > 0) {
+            finishResult(r, *t.curve);
+            out.push_back(r);
+        }
+    }
+    struct ReadTest { const char* name; hsize_t size, ops; bool random; double cap; const IOCostModel* curve; };
+    const ReadTest rtests[] = {
+        { "read_1MiB_random", 1 * MiB, 32, true,  2.0, &randRead }, // tile reads
+        { "read_64MiB_seq",  64 * MiB,  4, false, 3.0, &seqRead  }, // FITS block reads
+    };
+    for (const auto& t : rtests) {
+        IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size;
+        if (probeRead(inputFileName, r, t.ops, t.random, t.cap, buf.data(), rng) && r.ops > 0) {
+            finishResult(r, *t.curve);
+            out.push_back(r);
+        }
+    }
+
+    std::ostringstream summary;
+    for (const auto& r : out) {
+        std::cout << "IO_PROBE : " << r.name << " ops=" << r.ops << " bytes/op=" << r.bytesPerOp
+                  << " buffered=" << r.bufferedSec << " s total=" << r.totalSec << " s -> " << r.mbPerSec
+                  << " MB/s, curve " << r.curveMbPerSec << " MB/s, factor " << r.factor << std::endl;
+        summary << " " << r.name << "=" << r.factor;
+    }
+    std::cout << "IO_PROBE_SUMMARY : probe_time=" << secondsSince(t0) << " s, factors (measured/curve):" << summary.str() << std::endl;
+    std::cout << "--------------------------------------------------------------------------" << std::endl;
+    return out;
 }

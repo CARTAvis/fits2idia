@@ -162,6 +162,23 @@ void addTiledRotationPhases(IOCostBreakdown& result,
                             const IOCostModel& readModel, const IOCostModel& writeModel,
                             const std::vector<hsize_t>& swizzledChunks, hsize_t tileSize = TILE_SIZE);
 
-bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel& writeBW, bool use_random_read_write=false );
+bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel& writeBW, bool use_random_read_write=false, bool quiet=false );
+
+// Quick file-system probe (-P), RECORD ONLY: a few seconds of writes in the output directory and reads
+// of the input FITS file, compared with the curves of get_io_cost_model(system_name).
+// The results are printed (IO_PROBE lines) and returned for the .status file, but they do NOT change any
+// prediction or the converter choice yet (see docs/io_cost_calibration.md section 5).
+struct IOProbeResult {
+    std::string name;      // e.g. "write_16KiB_random"
+    hsize_t bytesPerOp{0};
+    hsize_t ops{0};        // operations completed (a test stops early at its time cap)
+    double bufferedSec{0}; // time of the write()/read() calls only
+    double totalSec{0};    // including fsync for writes (= bufferedSec for reads)
+    double mbPerSec{0};    // bytes / totalSec / 1e6
+    double curveMbPerSec{0}; // what the cost-model curve predicts at bytesPerOp
+    double factor{0};      // mbPerSec / curveMbPerSec (>1 faster than the curve, <1 slower)
+};
+std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const std::string& inputFileName,
+                                      const char* system_name);
 
 #endif
