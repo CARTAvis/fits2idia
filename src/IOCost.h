@@ -166,10 +166,15 @@ bool get_io_cost_model(const char* system_name, IOCostModel& readBW, IOCostModel
 
 // Quick file-system probe (-P), RECORD ONLY: a few seconds of writes in the output directory and reads
 // of the input FITS file, compared with the curves of get_io_cost_model(system_name).
-// The results are printed (IO_PROBE lines) and returned for the .status file, but they do NOT change any
+// The results are printed (IO_PROBE lines), appended to a text file that is kept across runs (one line per
+// test: TYPE UNIXTIME BLOCK_SIZE_MB BYTES_PER_SEC ..., default fits2idia_ioprobe.txt in the output directory,
+// or the path in environment variable FITS2IDIA_IOPROBE_FILE; "-" = no file) and returned for the .status
+// file, but they do NOT change any
 // prediction or the converter choice yet (see docs/io_cost_calibration.md section 5).
 struct IOProbeResult {
     std::string name;      // e.g. "write_16KiB_random"
+    std::string type;      // "write-random", "write-seq", "read-random", "read-seq" (for the probe file)
+    double unixTime{0};    // start of the test, seconds since 1970 (for the probe file)
     hsize_t bytesPerOp{0};
     hsize_t ops{0};        // operations completed (a test stops early at its time cap)
     double bufferedSec{0}; // time of the write()/read() calls only

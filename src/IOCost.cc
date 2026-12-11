@@ -404,8 +404,18 @@ void addTiledRotationPhases(IOCostBreakdown& result,
 #include <sys/stat.h>
 #include <random>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <sys/time.h>
 
 namespace {
+
+double unixNow() {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return tv.tv_sec + tv.tv_usec * 1e-6;
+}
 
 double secondsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -448,6 +458,7 @@ bool probeWrite(const std::string& path, IOProbeResult& r, hsize_t maxOps, hsize
     const hsize_t slots = std::max<hsize_t>(1, spanBytes / r.bytesPerOp);
     std::uniform_int_distribution<hsize_t> pick(0, slots - 1);
     bool ok = true;
+    r.unixTime = unixNow();
     auto t0 = std::chrono::steady_clock::now();
     for (hsize_t i = 0; i < maxOps; i++) {
         off_t off = (off_t)((random ? pick(rng) : i) * r.bytesPerOp);
@@ -485,6 +496,7 @@ bool probeRead(const std::string& path, IOProbeResult& r, hsize_t maxOps, bool r
     fdatasync(fd); // DONTNEED does not drop dirty pages (e.g. an input file that was only just written)
     for (off_t o : offs) posix_fadvise(fd, o, r.bytesPerOp, POSIX_FADV_DONTNEED);
     bool ok = true;
+    r.unixTime = unixNow();
     auto t0 = std::chrono::steady_clock::now();
     for (off_t o : offs) {
         if (!fullPread(fd, buf, r.bytesPerOp, o)) { ok = false; break; }
@@ -524,7 +536,7 @@ std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const s
         { "write_64MiB_seq",    64 * MiB,  4,    0,       false, 4.0, &seqWrite  }, // large block / strip writes
     };
     for (const auto& t : wtests) {
-        IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size;
+        IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size; r.type = t.random ? "write-random" : "write-seq";
         if (probeWrite(tmp, r, t.ops, t.span, t.random, t.cap, buf.data(), rng) && r.ops > 0) {
             finishResult(r, *t.curve);
             out.push_back(r);
@@ -536,11 +548,49 @@ std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const s
         { "read_64MiB_seq",  64 * MiB,  4, false, 3.0, &seqRead  }, // FITS block reads
     };
     for (const auto& t : rtests) {
-        IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size;
+        IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size; r.type = t.random ? "read-random" : "read-seq";
         if (probeRead(inputFileName, r, t.ops, t.random, t.cap, buf.data(), rng) && r.ops > 0) {
             finishResult(r, *t.curve);
             out.push_back(r);
         }
+    }
+
+    // permanent record: one line per test appended to a text file kept across runs, for plotting the state of
+    // the file system over time. Default: fits2idia_ioprobe.txt in the output directory; FITS2IDIA_IOPROBE_FILE
+    // overrides it ("-" = no file). The first 4 columns are the curve points (block size, bandwidth) with a time stamp.
+    std::string probeFile;
+    if (const char* env = getenv("FITS2IDIA_IOPROBE_FILE")) {
+        probeFile = env;
+    } else {
+        const auto slash = outputFileName.find_last_of('/');
+        probeFile = (slash == std::string::npos ? std::string("") : outputFileName.substr(0, slash + 1)) + "fits2idia_ioprobe.txt";
+    }
+    if (!probeFile.empty() && probeFile != "-" && !out.empty()) {
+        struct stat st;
+        const bool isNew = (stat(probeFile.c_str(), &st) != 0 || st.st_size == 0);
+        char host[256] = "unknown";
+        gethostname(host, sizeof(host) - 1);
+        std::ostringstream lines;
+        if (isNew) {
+            lines << "# TYPE UNIXTIME BLOCK_SIZE_MB BYTES_PER_SEC CURVE_BYTES_PER_SEC OPS TOTAL_SEC BUFFERED_SEC SYSTEM HOST JOBID OUTPUT\n";
+        }
+        const char* job = getenv("SLURM_JOB_ID");
+        char buf[512];
+        for (const auto& r : out) {
+            snprintf(buf, sizeof(buf), "%s %.3f %.6f %.6e %.6e %llu %.6f %.6f %s %s %s %s\n",
+                     r.type.c_str(), r.unixTime, r.bytesPerOp / (1024.0 * 1024.0), r.mbPerSec * 1e6, r.curveMbPerSec * 1e6,
+                     (unsigned long long)r.ops, r.totalSec, r.bufferedSec, system_name, host, job ? job : "-", outputFileName.c_str());
+            lines << buf;
+        }
+        // one write() with O_APPEND, so that lines of runs appending at the same time do not interleave
+        int fd = open(probeFile.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        const std::string text = lines.str();
+        if (fd < 0 || write(fd, text.data(), text.size()) != (ssize_t)text.size()) {
+            std::cout << "WARNING : IO_PROBE cannot append to " << probeFile << " (" << strerror(errno) << ")" << std::endl;
+        } else {
+            std::cout << "IO_PROBE results appended to " << probeFile << std::endl;
+        }
+        if (fd >= 0) close(fd);
     }
 
     std::ostringstream summary;
