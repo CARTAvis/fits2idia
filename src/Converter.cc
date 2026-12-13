@@ -77,7 +77,10 @@ void Converter::convert() {
     
     // TODO dataset variables should be local and passed into the copy function?
     
-    outputFile = H5::H5File(tempOutputFileName, H5F_ACC_TRUNC);
+    // HDF5 2.0's default format loses the attribute creation order that CARTA reads the header in
+    H5::FileAccPropList fileAccPropList;
+    fileAccPropList.setLibverBounds(H5F_LIBVER_EARLIEST, H5F_LIBVER_LATEST);
+    outputFile = H5::H5File(tempOutputFileName, H5F_ACC_TRUNC, H5::FileCreatPropList::DEFAULT, fileAccPropList);
     outputGroup = outputFile.createGroup("0");
     
     std::vector<hsize_t> chunkDims;
