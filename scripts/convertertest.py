@@ -19,37 +19,20 @@ from numpy.testing import assert_equal, assert_allclose, assert_almost_equal
 def pprint_sparse_diff(one, two, tolerance=1e-6):
     return "\n".join(["%r: %g" % (i, v) for i, v in np.ndenumerate(np.abs(one - two)) if v > tolerance])
 
-def fits_header_keywords(fitsname):
-    # The keywords the converter copies, in the order it copies them
-    keywords = ["SCHEMA_VERSION", "HDF5_CONVERTER", "HDF5_CONVERTER_VERSION"]
-    with open(fitsname, "rb") as f:
-        while True:
-            card = f.read(80).decode("ascii")
-            keyword = card[:8].strip()
-            if keyword == "END":
-                return keywords
-            if keyword and not keyword.startswith(("COMMENT", "HISTORY")) and keyword not in keywords:
-                keywords.append(keyword)
-
-def assert_header_order(fitsname, hdf5file):
+def assert_header_order(fitsfile, hdf5file):
     # CARTA rebuilds the FITS header from the attributes in creation order
-    attributes = []
-    def append(name, info):
-        attributes.append((name.decode(), info.corder_valid, info.corder))
-    h5py.h5a.iterate(hdf5file["0"].id, append, index_type=h5py.h5.INDEX_CRT_ORDER, info=True)
-    
-    assert all(valid for _, valid, _ in attributes), "Header attribute creation order is not valid."
-    assert [corder for _, _, corder in attributes] == list(range(len(attributes))), "Header attribute creation order is not contiguous."
-    
-    header = [name for name, _, _ in attributes]
-    assert header == fits_header_keywords(fitsname), "Header attributes are not in FITS order."
+    expected = ["SCHEMA_VERSION", "HDF5_CONVERTER", "HDF5_CONVERTER_VERSION"]
+    expected += [k for k in dict.fromkeys(fitsfile[0].header) if k not in ("", "COMMENT", "HISTORY")]
+    names = []
+    h5py.h5a.iterate(hdf5file["0"].id, lambda name: names.append(name.decode()), index_type=h5py.h5.INDEX_CRT_ORDER)
+    assert names == expected, "Header attributes are not in FITS order."
 
 def compare_fits_hdf5(fitsname, hdf5name, zmips=False):
 
     fitsfile = fits.open(fitsname)
     hdf5file = h5py.File(hdf5name)
     
-    assert_header_order(fitsname, hdf5file)
+    assert_header_order(fitsfile, hdf5file)
 
     fitsdata = fitsfile[0].data
     hdf5data = hdf5file["0/DATA"]

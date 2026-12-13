@@ -77,8 +77,7 @@ void Converter::convert() {
     
     // TODO dataset variables should be local and passed into the copy function?
     
-    // CARTA reads the header back in attribute creation order. HDF5 2.0 writes the 1.8 file format
-    // by default, which loses that order for more than 8 attributes, so we ask for the oldest format.
+    // HDF5 2.0's default format loses the attribute creation order that CARTA reads the header in
     H5::FileAccPropList fileAccPropList;
     fileAccPropList.setLibverBounds(H5F_LIBVER_EARLIEST, H5F_LIBVER_LATEST);
     outputFile = H5::H5File(tempOutputFileName, H5F_ACC_TRUNC, H5::FileCreatPropList::DEFAULT, fileAccPropList);
