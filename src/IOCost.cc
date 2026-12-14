@@ -408,6 +408,8 @@ void addTiledRotationPhases(IOCostBreakdown& result,
 #include <cstdlib>
 #include <ctime>
 #include <sys/time.h>
+#include <sys/uio.h>
+#include <climits>
 
 namespace {
 
@@ -421,21 +423,39 @@ double secondsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-bool fullPwrite(int fd, const char* buf, size_t n, off_t off) {
+// One operation of n bytes may be larger than the buffer: the same buffer is passed several times in one
+// pwritev/preadv call, so a 256 MiB operation is still a single system call while the probe's memory stays
+// at bufSize (the probe buffer would otherwise show up in PEAK_RSS_MB of small conversions).
+size_t fillIov(std::vector<struct iovec>& iov, const char* buf, size_t bufSize, size_t n) {
+    iov.clear();
+    size_t total = 0;
+    while (total < n && iov.size() < (size_t)IOV_MAX) {
+        size_t len = std::min(bufSize, n - total);
+        iov.push_back({ (void*)buf, len });
+        total += len;
+    }
+    return total;
+}
+
+bool fullPwrite(int fd, const char* buf, size_t bufSize, size_t n, off_t off) {
+    std::vector<struct iovec> iov;
     while (n > 0) {
-        ssize_t w = pwrite(fd, buf, n, off);
+        fillIov(iov, buf, bufSize, n);
+        ssize_t w = pwritev(fd, iov.data(), (int)iov.size(), off);
         if (w < 0) { if (errno == EINTR) continue; return false; }
-        buf += w; n -= w; off += w;
+        n -= w; off += w; // the data pattern does not matter, so a partial write just continues with the rest
     }
     return true;
 }
 
-bool fullPread(int fd, char* buf, size_t n, off_t off) {
+bool fullPread(int fd, char* buf, size_t bufSize, size_t n, off_t off) {
+    std::vector<struct iovec> iov;
     while (n > 0) {
-        ssize_t r = pread(fd, buf, n, off);
+        fillIov(iov, buf, bufSize, n);
+        ssize_t r = preadv(fd, iov.data(), (int)iov.size(), off);
         if (r < 0) { if (errno == EINTR) continue; return false; }
         if (r == 0) return false; // end of file
-        buf += r; n -= r; off += r;
+        n -= r; off += r;
     }
     return true;
 }
@@ -449,7 +469,7 @@ void finishResult(IOProbeResult& r, const IOCostModel& curve) {
 
 // random=true : ops at random aligned offsets within [0, spanBytes); random=false : consecutive ops from 0
 bool probeWrite(const std::string& path, IOProbeResult& r, hsize_t maxOps, hsize_t spanBytes, bool random,
-                double timeCapSec, const char* buf, std::mt19937_64& rng) {
+                double timeCapSec, const char* buf, size_t bufSize, std::mt19937_64& rng) {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         std::cout << "WARNING : IO_PROBE cannot create " << path << " (" << strerror(errno) << ") -> write probe skipped" << std::endl;
@@ -462,7 +482,7 @@ bool probeWrite(const std::string& path, IOProbeResult& r, hsize_t maxOps, hsize
     auto t0 = std::chrono::steady_clock::now();
     for (hsize_t i = 0; i < maxOps; i++) {
         off_t off = (off_t)((random ? pick(rng) : i) * r.bytesPerOp);
-        if (!fullPwrite(fd, buf, r.bytesPerOp, off)) { ok = false; break; }
+        if (!fullPwrite(fd, buf, bufSize, r.bytesPerOp, off)) { ok = false; break; }
         r.ops++;
         if (secondsSince(t0) > timeCapSec) break;
     }
@@ -476,7 +496,7 @@ bool probeWrite(const std::string& path, IOProbeResult& r, hsize_t maxOps, hsize
 }
 
 bool probeRead(const std::string& path, IOProbeResult& r, hsize_t maxOps, bool random, double timeCapSec,
-               char* buf, std::mt19937_64& rng) {
+               char* buf, size_t bufSize, std::mt19937_64& rng) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         std::cout << "WARNING : IO_PROBE cannot open " << path << " (" << strerror(errno) << ") -> read probe skipped" << std::endl;
@@ -499,7 +519,7 @@ bool probeRead(const std::string& path, IOProbeResult& r, hsize_t maxOps, bool r
     r.unixTime = unixNow();
     auto t0 = std::chrono::steady_clock::now();
     for (off_t o : offs) {
-        if (!fullPread(fd, buf, r.bytesPerOp, o)) { ok = false; break; }
+        if (!fullPread(fd, buf, bufSize, r.bytesPerOp, o)) { ok = false; break; }
         r.ops++;
         if (secondsSince(t0) > timeCapSec) break;
     }
@@ -517,7 +537,7 @@ std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const s
     get_io_cost_model(system_name, randRead, randWrite, true, true);
 
     const hsize_t KiB = 1024, MiB = 1024 * 1024;
-    const size_t bufSize = 64 * MiB; // transient, freed before the conversion starts
+    const size_t bufSize = 64 * MiB; // transient, freed before the conversion starts; larger ops reuse it (fullPwrite)
     std::vector<char> buf(bufSize);
     for (size_t i = 0; i < bufSize; i++) buf[i] = (char)(i * 2654435761u >> 24); // non-zero, not trivially compressible
     std::mt19937_64 rng(std::random_device{}());
@@ -533,11 +553,13 @@ std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const s
     const WriteTest wtests[] = {
         { "write_16KiB_random", 16 * KiB, 256, 256 * MiB, true,  2.0, &randWrite }, // swizzled writes of small-depth cubes
         { "write_1MiB_random",  1 * MiB,  64, 1024 * MiB, true,  3.0, &randWrite }, // standard/swizzled tile writes of medium cubes
+        { "write_16MiB_seq",    16 * MiB,  8,    0,       false, 2.0, &seqWrite  }, // fills the gap between 1 and 64 MiB
         { "write_64MiB_seq",    64 * MiB,  4,    0,       false, 4.0, &seqWrite  }, // large block / strip writes
+        { "write_256MiB_seq",  256 * MiB,  2,    0,       false, 4.0, &seqWrite  }, // very large block writes
     };
     for (const auto& t : wtests) {
         IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size; r.type = t.random ? "write-random" : "write-seq";
-        if (probeWrite(tmp, r, t.ops, t.span, t.random, t.cap, buf.data(), rng) && r.ops > 0) {
+        if (probeWrite(tmp, r, t.ops, t.span, t.random, t.cap, buf.data(), bufSize, rng) && r.ops > 0) {
             finishResult(r, *t.curve);
             out.push_back(r);
         }
@@ -545,11 +567,13 @@ std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const s
     struct ReadTest { const char* name; hsize_t size, ops; bool random; double cap; const IOCostModel* curve; };
     const ReadTest rtests[] = {
         { "read_1MiB_random", 1 * MiB, 32, true,  2.0, &randRead }, // tile reads
+        { "read_16MiB_seq",  16 * MiB,  8, false, 2.0, &seqRead  }, // fills the gap between 1 and 64 MiB
         { "read_64MiB_seq",  64 * MiB,  4, false, 3.0, &seqRead  }, // FITS block reads
+        { "read_256MiB_seq", 256 * MiB, 2, false, 4.0, &seqRead  }, // very large FITS block reads (skipped if the input is smaller)
     };
     for (const auto& t : rtests) {
         IOProbeResult r; r.name = t.name; r.bytesPerOp = t.size; r.type = t.random ? "read-random" : "read-seq";
-        if (probeRead(inputFileName, r, t.ops, t.random, t.cap, buf.data(), rng) && r.ops > 0) {
+        if (probeRead(inputFileName, r, t.ops, t.random, t.cap, buf.data(), bufSize, rng) && r.ops > 0) {
             finishResult(r, *t.curve);
             out.push_back(r);
         }
