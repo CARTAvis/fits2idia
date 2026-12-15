@@ -551,7 +551,8 @@ std::vector<IOProbeResult> runIOProbe(const std::string& outputFileName, const s
     std::vector<IOProbeResult> out;
     struct WriteTest { const char* name; hsize_t size, ops, span; bool random; double cap; const IOCostModel* curve; };
     const WriteTest wtests[] = {
-        { "write_16KiB_random", 16 * KiB, 256, 256 * MiB, true,  2.0, &randWrite }, // swizzled writes of small-depth cubes
+        { "write_16KiB_random", 16 * KiB, 4096, 256 * MiB, true,  2.0, &randWrite }, // swizzled writes of small-depth cubes;
+                                                                                       // 64 MiB so the final fsync does not dominate
         { "write_1MiB_random",  1 * MiB,  64, 1024 * MiB, true,  3.0, &randWrite }, // standard/swizzled tile writes of medium cubes
         { "write_16MiB_seq",    16 * MiB,  8,    0,       false, 2.0, &seqWrite  }, // fills the gap between 1 and 64 MiB
         { "write_64MiB_seq",    64 * MiB,  4,    0,       false, 4.0, &seqWrite  }, // large block / strip writes
