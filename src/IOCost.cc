@@ -56,6 +56,25 @@ IOOpEstimate estimateHyperslabIO(const std::vector<hsize_t>& datasetDims,
     return est;
 }
 
+IOOpEstimate estimateHyperslabRead(const std::vector<hsize_t>& datasetDims,
+                                   const std::vector<hsize_t>& chunkDims,
+                                   const std::vector<hsize_t>& selectionOffset,
+                                   const std::vector<hsize_t>& selectionCount,
+                                   hsize_t elementSize) {
+    if (chunkDims.empty()) return estimateHyperslabIO(datasetDims, chunkDims, selectionCount, elementSize);
+
+    IOOpEstimate est{1, product(chunkDims) * elementSize, 0};
+    for (size_t i = 0; i < chunkDims.size(); i++) {
+        if (selectionCount[i] == 0) return IOOpEstimate{};
+        // from the offset, so that a tile crossing a chunk boundary counts both chunks (e.g. T = 100)
+        const hsize_t firstChunk = selectionOffset[i] / chunkDims[i];
+        const hsize_t lastChunk  = (selectionOffset[i] + selectionCount[i] - 1) / chunkDims[i];
+        est.transactions *= lastChunk - firstChunk + 1;
+    }
+    est.totalBytes = est.transactions * est.bytesPerTransaction;
+    return est;
+}
+
 IOOpEstimate combineEstimates(const IOOpEstimate& a, const IOOpEstimate& b) {
     IOOpEstimate c;
     c.transactions = a.transactions + b.transactions;
@@ -356,7 +375,9 @@ void addTiledRotationPhases(IOCostBreakdown& result,
     if (depth <= 1) return; // no rotation pass at all in this case
 
     std::vector<hsize_t> standardDims = {stokes, depth, height, width};
-    std::vector<hsize_t> chunkDims    = {1, 1, TILE_SIZE, TILE_SIZE};
+    // DATA is chunked only if both image dims are >= TILE_SIZE (as in Converter.cc)
+    std::vector<hsize_t> chunkDims    = useChunks({height, width}) ? std::vector<hsize_t>{1, 1, TILE_SIZE, TILE_SIZE}
+                                                                   : std::vector<hsize_t>{};
     std::vector<hsize_t> swizzledDims = {stokes, width, height, depth};
     std::vector<hsize_t> statsZDims   = {stokes, height, width};
 
@@ -371,8 +392,8 @@ void addTiledRotationPhases(IOCostBreakdown& result,
         for (hsize_t yOffset = 0; yOffset < height; yOffset += tileSize) {
             hsize_t ySize = std::min(tileSize, height - yOffset);
 
-            auto r = estimateHyperslabIO(standardDims, chunkDims,
-                                          {1, depth, ySize, xSize}, sizeof(float));
+            auto r = estimateHyperslabRead(standardDims, chunkDims, {0, 0, yOffset, xOffset},
+                                           {1, depth, ySize, xSize}, sizeof(float));
             readAcc.add(repeatEstimate(r, stokes), readModel);
 
             auto w = estimateHyperslabIO(swizzledDims, swizzledChunks, {1, xSize, ySize, depth}, sizeof(float)); // was {}                                          
