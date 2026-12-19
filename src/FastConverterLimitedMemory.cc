@@ -50,7 +50,7 @@ void FastConverterLimitedMemory::setMemoryLimit(int _memoryLimitInMb) {
             std::cout << "WARNING (FastConverterLimitedMemory) : this converter keeps the whole cube in memory ("
                       << depth * height * width * sizeof(float) * 1e-9 << " GB of data, minimum " << peakMemory(stripWidth, mipChannelBlock) * 1e-9
                       << " GB in total) which exceeds the memory limit of " << memoryLimit * 1e-9
-                      << " GB (-a cannot reduce it) -> use -T spatial, twopass or micro instead" << std::endl;
+                      << " GB (-a cannot reduce it) -> use -T auto, twopass or micro instead" << std::endl;
         }
     } else {
         stripWidth = width;

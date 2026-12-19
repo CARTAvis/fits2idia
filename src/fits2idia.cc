@@ -110,12 +110,12 @@ bool getOptions(int argc, char** argv, commandLineOptions& cmdLineOptions) {
     << "\t   twopass      : channel-parallel two-pass converter (aliases: channel, frequency, 2pass, channel-twopass, frequency-twopass, fast-twopass)" << std::endl
     << "\t   micro        : minimum-memory converter (row blocks)" << std::endl
     << "\t   fast-limited : keeps the cube in memory, rotates in strips of columns sized to the memory limit (alias: limited)" << std::endl
-    << "\t   spatial      : pixel-parallel smart converter (deprecated, to be removed)" << std::endl
+    << "\t   spatial      : pixel-parallel smart converter (deprecated: manual use only, not selected by auto)" << std::endl
     << "-M\tMemory limit in MB [default: memory_limit from /etc/fits2idiarc, otherwise 90% of the limit detected from the system (cgroup, SLURM, ulimit -v or MemAvailable)]" << std::endl
     << "-a\tAdjust the selected converter's parameters (block size -B, threads) to fit in the memory limit." << std::endl
     << "\tAlways on with -T auto (unless -B is given). Without -a an explicit -T converter runs with -B (default 1) and stops if it does not fit." << std::endl
     << "\tfast-limited and micro always size their buffers from the memory limit, with or without -a" << std::endl
-    << "-B\tFixed number of channels (blocks) read in one read transaction, used by twopass and spatial [default: 1, or chosen automatically with -a]." << std::endl
+    << "-B\tFixed number of channels (blocks) read in one read transaction, used by twopass and spatial (deprecated) [default: 1, or chosen automatically with -a]." << std::endl
     << "\tOverrides the automatic choice of -a whatever the order of the options; with -T auto it also switches the memory adjustment off unless -a is given" << std::endl
     << "-R\tReport predicted memory usage and execution time without performing the conversion" << std::endl
     << "-m\tReport predicted memory usage and exit without performing the conversion. This is for backward compatibility, use -R to also see predicted exection time." << std::endl

@@ -58,9 +58,10 @@ MemoryUsage SmartFastTwoPassConverter::calculateMemoryUsage() {
     if (depth > 1) {
         // standardSlice + rotatedSlice: one full-depth tile each, for ONE Stokes at a time.
         // Must match sliceSize in SmartConverter::calculateRotatedDataAndCubeHistogram().
-        // TILE_SIZE x TILE_SIZE, capped at the image size (edge tiles reuse a prefix of the buffers).
-        const hsize_t tileH = std::min(TILE_SIZE, height);
-        const hsize_t tileW = std::min(TILE_SIZE, width);
+        // rotation tile T x T (TILE_SIZE unless changed), capped at the image size (edge tiles reuse a prefix of the buffers).
+        const hsize_t T = (hsize_t)rotation_tile_size;
+        const hsize_t tileH = std::min(T, height);
+        const hsize_t tileW = std::min(T, width);
         hsize_t sliceSize = product(trimAxes({1, depth, tileH, tileW}, N));
         m.sizes["Rotation tile slices"] = 2 * sliceSize * sizeof(float);
 
@@ -128,7 +129,7 @@ void SmartFastTwoPassConverter::copyAndCalculate() {
     // FIX 2: no rotatedCube here any more -- the rotated (swizzled) dataset is produced entirely by the
     //        tiled rotation pass (calculateRotatedDataAndCubeHistogram), which reads back standardDataSet.
     TIMER(timer.start("Allocate"););
-    VERBOSE(1, std::cout << "MEMORY : stokes:" << stokes << " depth: " << depth << " TILE_SIZE:" << TILE_SIZE << " N:" << N << std::endl;);
+    VERBOSE(1, std::cout << "MEMORY : stokes:" << stokes << " depth: " << depth << " rotation tile:" << rotation_tile_size << " N:" << N << std::endl;);
     VERBOSE(1, std::cout << "MEMORY (SmartFastTwoPassConverter::copyAndCalculate): allocating standardCube with size " << double(height * width * sliceIncrement*sizeof(float))/1e9 << " GB " << std::endl << std::flush;);
     standardCube = new float[height * width * sliceIncrement];
     rotatedCube = nullptr;
@@ -401,8 +402,9 @@ IOCostBreakdown SmartFastTwoPassConverter::estimateIO(hsize_t stokes, hsize_t de
     // swizzledDataSet: same decision as Converter::convert() ({} = contiguous)
     const std::vector<hsize_t> swizzledChunks = getSwizzledChunkDims();
 
-    // statsZ: chunked {1, min(TILE,H), min(TILE,W)}
-    const std::vector<hsize_t> statsZChunks = {1, std::min((hsize_t)TILE_SIZE, height), std::min((hsize_t)TILE_SIZE, width)};
+    // rotation tile (TILE_SIZE unless changed); statsZ is chunked {1, min(T,H), min(T,W)} (Converter::convert())
+    const hsize_t T = (hsize_t)rotation_tile_size;
+    const std::vector<hsize_t> statsZChunks = {1, std::min(T, height), std::min(T, width)};
 
     // On-disk element sizes of the 5 basic-stats datasets: MIN, MAX, SUM, SUM_SQ are created as
     // float (4 bytes, the double buffers are converted on write), NAN_COUNT as int64 (8 bytes).
@@ -480,10 +482,10 @@ IOCostBreakdown SmartFastTwoPassConverter::estimateIO(hsize_t stokes, hsize_t de
         PhaseAccumulator readAcc, writeAcc, statsZAcc;
 
         // same tile grid as calculateRotatedDataAndCubeHistogram, so edge tiles get their own size
-        for (hsize_t xOffset = 0; xOffset < width; xOffset += TILE_SIZE) {
-            hsize_t xSize = std::min(TILE_SIZE, width - xOffset);
-            for (hsize_t yOffset = 0; yOffset < height; yOffset += TILE_SIZE) {
-                hsize_t ySize = std::min(TILE_SIZE, height - yOffset);
+        for (hsize_t xOffset = 0; xOffset < width; xOffset += T) {
+            hsize_t xSize = std::min(T, width - xOffset);
+            for (hsize_t yOffset = 0; yOffset < height; yOffset += T) {
+                hsize_t ySize = std::min(T, height - yOffset);
 
                 // readHdf5Data(standardDataSet, ...) of {1, depth, ySize, xSize}
                 auto r = estimateHyperslabIO(standardDims4, standardChunks, {1, depth, ySize, xSize}, sizeof(float));

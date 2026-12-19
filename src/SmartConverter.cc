@@ -18,7 +18,19 @@ SmartConverter::SmartConverter(std::string inputFileName, std::string outputFile
 #ifdef _OPENMP
    allowed_mipmaps_threads = omp_get_max_threads();
 #endif       
-   
+
+   // TEMPORARY (two-stage step 1, testing only): FITS2IDIA_ROTATION_TILE overrides the tile of the shared rotation
+   // pass (spatial and TwoPass). MicroMemoryConverter sets its own tile after this constructor, so it is not affected.
+   // To be replaced by fitToMemory / an option in the two-stage converter.
+   if (const char* env = getenv("FITS2IDIA_ROTATION_TILE")) {
+      const int t = atoi(env);
+      if (t >= 16 && t <= (int)TILE_SIZE) {
+         rotation_tile_size = t;
+         std::cout << "WARNING : rotation tile set to " << t << " x " << t << " by FITS2IDIA_ROTATION_TILE (testing only; spatial and twopass, micro sets its own)" << std::endl;
+      } else {
+         std::cout << "WARNING : FITS2IDIA_ROTATION_TILE=" << env << " ignored (allowed range 16 - " << TILE_SIZE << ")" << std::endl;
+      }
+   }
 }
 
 MemoryUsage SmartConverter::calculateMemoryUsage() {
@@ -65,8 +77,9 @@ MemoryUsage SmartConverter::calculateMemoryUsage() {
     hsize_t total_rotation_pass = 0;
     if (depth > 1) {
         // one Stokes at a time, tile capped at the image size (agrees with calculateRotatedDataAndCubeHistogram)
-        const hsize_t tileH = std::min(TILE_SIZE, height);
-        const hsize_t tileW = std::min(TILE_SIZE, width);
+        const hsize_t T = (hsize_t)rotation_tile_size;
+        const hsize_t tileH = std::min(T, height);
+        const hsize_t tileW = std::min(T, width);
         hsize_t sliceSize = product(trimAxes({1, depth, tileH, tileW}, N));
         m.sizes["Rotation"] = 2*sliceSize*sizeof(float);
         VERBOSE(1, std::cout << "MEMORY_ESTIMATE: rotation " << m.sizes["Rotation"] * 1e-9 << " GB " << std::endl;);
@@ -197,7 +210,7 @@ void SmartConverter::copyAndCalculate() {
     auto start1 = std::chrono::high_resolution_clock::now();    
     // Allocate one channel at a time, and no swizzled data
     TIMER(timer.start("Allocate"););
-    VERBOSE(1, std::cout << "MEMORY : stokes:" << stokes << " depth: " << depth << " TILE_SIZE:" << TILE_SIZE << " N:" << N << std::endl;);
+    VERBOSE(1, std::cout << "MEMORY : stokes:" << stokes << " depth: " << depth << " rotation tile:" << rotation_tile_size << " N:" << N << std::endl;);
     VERBOSE(1, std::cout << "MEMORY (SmartConverter::copyAndCalculate): allocating standardCube with size " << double(height * width * sliceIncrement*sizeof(float))/1e9 << " GB " << std::endl << std::flush;);
     standardCube = new float[height * width * sliceIncrement];    
     
@@ -536,16 +549,19 @@ double SmartConverter::calculateRotatedDataAndCubeHistogram(double& total_io_ms,
                                                               const std::vector<double>& savedCubeMax)
 {
     auto start = std::chrono::high_resolution_clock::now();
-    hsize_t numTiles = std::ceil(width / TILE_SIZE) * std::ceil(height / TILE_SIZE);
+    // rotation tile (TILE_SIZE unless changed); the DATA chunks stay TILE_SIZE x TILE_SIZE, so T < TILE_SIZE
+    // reads each DATA chunk (TILE_SIZE/T)^2 times
+    const hsize_t T = (hsize_t)rotation_tile_size;
+    hsize_t numTiles = ((width + T - 1) / T) * ((height + T - 1) / T);   // integer ceil (was ceil of an integer division)
     const hsize_t tileProgressStride = std::max((hsize_t)1, (hsize_t)(numTiles / 100));
 
     DEBUG(std::cout << "Performing tiled rotation with folded cube histogram." << std::endl;);
     PROGRESS("Tiled rotation, Z stats & cube histogram" << std::endl);
     TIMER(timer.start("Allocate"););
 
-    // tiles are at most TILE_SIZE x TILE_SIZE, but never larger than the image itself (e.g. 64 x 64 x 100000)
-    const hsize_t tileH = std::min(TILE_SIZE, height);
-    const hsize_t tileW = std::min(TILE_SIZE, width);
+    // tiles are at most T x T, but never larger than the image itself (e.g. 64 x 64 x 100000)
+    const hsize_t tileH = std::min(T, height);
+    const hsize_t tileW = std::min(T, width);
     hsize_t sliceSize = product(trimAxes({1, depth, tileH, tileW}, N));   // was {stokes, ...} but just 1 stokes at a time
     VERBOSE(1, std::cout << "MEMORY : sliceSize = " << sliceSize << " stokes:" << stokes << " depth: " << depth << " tile:" << tileH << "x" << tileW << " N:" << N << std::endl;);
     VERBOSE(1, std::cout << "MEMORY (SmartConverter::calculateRotatedDataAndCubeHistogram for standardSlice and rotatedSlice ): allocating " << double(2*sliceSize*sizeof(float))/1e9 << " GB " << std::endl << std::flush;);
@@ -601,11 +617,11 @@ double SmartConverter::calculateRotatedDataAndCubeHistogram(double& total_io_ms,
         total_rotation_pass_processing_ms += double(ms_d(endhist - starthist).count());
 
         hsize_t tileCount(0);
-        for (hsize_t xOffset = 0; xOffset < width; xOffset += TILE_SIZE) {
-            for (hsize_t yOffset = 0; yOffset < height; yOffset += TILE_SIZE) {
+        for (hsize_t xOffset = 0; xOffset < width; xOffset += T) {
+            for (hsize_t yOffset = 0; yOffset < height; yOffset += T) {
                 tileCount++;
-                hsize_t xSize = std::min(TILE_SIZE, width - xOffset);
-                hsize_t ySize = std::min(TILE_SIZE, height - yOffset);
+                hsize_t xSize = std::min(T, width - xOffset);
+                hsize_t ySize = std::min(T, height - yOffset);
 
                 DEBUG(std::cout << "+ Processing tile slice at " << xOffset << ", " << yOffset << "..." << std::flush;);
                 PROGRESS_DECIMATED(tileCount, tileProgressStride, "#");
@@ -921,7 +937,8 @@ IOCostBreakdown SmartConverter::estimateIO(hsize_t stokes, hsize_t depth, hsize_
     }
 
     // ---------- Rotation pass (only when depth > 1) ----------
-    addTiledRotationPhases(result, stokes, depth, height, width, readModel, writeModel, getSwizzledChunkDims());
+    addTiledRotationPhases(result, stokes, depth, height, width, readModel, writeModel, getSwizzledChunkDims(),
+                           (hsize_t)rotation_tile_size);
 
     // statsXYZ.writeHistogram(...): the cube histogram, once per stokes, after
     // the tile loop fills it in.

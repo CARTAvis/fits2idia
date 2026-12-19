@@ -126,6 +126,7 @@ std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileN
         std::string name;
         std::unique_ptr<Converter> ptr;
         bool canUse = false;
+        bool selectable = true;  // false: evaluated and listed in the comparison table, but never selected (deprecated)
         MemoryUsage mem;
         std::function<void(int)> setMemoryLimit; // empty if the converter has no memory-limit setter
     };
@@ -169,12 +170,16 @@ std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileN
     auto* smartfast2p = new SmartFastTwoPassConverter(inputFileName, outputFileName, progress, zMips);
     evaluate("SMART-FAST-TWO-PASS", smartfast2p, [smartfast2p](int mb) { smartfast2p->setMemoryLimit(mb); });
 
+    // spatial (SmartConverter, -T spatial) is deprecated (2026-12-17): on the l02 tests it was level with TwoPass at
+    // 33 GB and slower from 74 GB up, and it never fitted where MICRO did not. Still evaluated, so its prediction is
+    // listed in the comparison table, but auto never selects it. It remains available with an explicit -T spatial.
     auto* smartc = new SmartConverter(inputFileName, outputFileName, progress, zMips);
     evaluate("SMART", smartc, [smartc](int mb) { smartc->setMemoryLimit(mb); });
+    candidates.back().selectable = false;
 
-    // A candidate is valid if it fits in memory and has a real time estimate
+    // A candidate is valid if it may be selected, fits in memory and has a real time estimate
     // (exec_time_sec == 0 means estimateIO() is not implemented for that class).
-    auto isValid = [](const Candidate& c) { return c.canUse && c.mem.exec_time_sec > 0.0; };
+    auto isValid = [](const Candidate& c) { return c.selectable && c.canUse && c.mem.exec_time_sec > 0.0; };
 
     // valid first, then fastest, then least memory; stable_sort keeps declaration order on ties
     std::stable_sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b) {
@@ -197,8 +202,10 @@ std::unique_ptr<Converter> Converter::getOptimalConverter(std::string inputFileN
     printf("COMPARISON OF CONVERTERS (sorted by predicted execution time):\n");
     printf("-----------------------------------------------------------------------\n");
     for (const auto& c : candidates) {
-        printf("%s %-20s : %d %12.3f [MB] %10.3f [sec]\n", (&c == &*best) ? "*" : " ",
-               c.name.c_str(), c.canUse, c.mem.total/1e6, c.mem.exec_time_sec);
+        // the suffix comes after [sec], so parsers reading the first fields are not affected
+        printf("%s %-20s : %d %12.3f [MB] %10.3f [sec]%s\n", (&c == &*best) ? "*" : " ",
+               c.name.c_str(), c.canUse, c.mem.total/1e6, c.mem.exec_time_sec,
+               c.selectable ? "" : " (deprecated, not selected)");
     }
     printf("-----------------------------------------------------------------------\n");
 
@@ -238,6 +245,8 @@ std::unique_ptr<Converter> Converter::getConverter(std::string inputFileName, st
             DEBUG(std::cout << "DEBUG : using MicroMemoryConverter object" << std::endl;);
             break;
         case eSmartConverterSpatialParallel:
+            std::cout << "WARNING : -T spatial is deprecated: kept for manual use only, -T auto does not select it "
+                      << "(-T twopass or micro are usually as fast or faster)" << std::endl;
             ptr = new SmartConverter(inputFileName, outputFileName, progress, zMips);
             DEBUG(std::cout << "DEBUG : using SmartConverter object" << std::endl;);
             break;
